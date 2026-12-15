@@ -308,7 +308,7 @@ class CARRA2DomainLoader(CARRA2DataLoader):
         self.index, self.index_test = np.flatnonzero(train), np.flatnonzero(test)
         self.labels, self.labels_test = labels[train], labels[test]
         self.hgt = torch.from_numpy(np.load(path / "hgt.npy")) / hgt_factor
-        self.lat, self.lon = (torch.from_numpy(np.load(path / f"{v}.npy", mmap_mode="r")[:]) for v in ("lat", "lon"))
+        self.lat, self.lon = (torch.from_numpy(np.load(path / f"{v}.npy")) for v in ("lat", "lon"))
         self.h, self.w = self.hgt.shape
         self.origin = tuple(meta["alaska_origin"])
 

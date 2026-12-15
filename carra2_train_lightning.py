@@ -32,6 +32,11 @@ from lightning.pytorch.plugins.environments import SLURMEnvironment
 
 from carra2_train import CHECKPOINT, CHECKPOINT_HOLDOUT, HOLDOUTS, Batches, box, build_model, flow_loss, open_data
 
+# Lightning builds DDP on a side stream, so gradients arrive on another stream than
+# the one their accumulator was made on: at most a little synchronization, every step.
+if hasattr(torch.autograd.graph, "set_warn_on_accumulate_grad_stream_mismatch"):
+    torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False)
+
 
 class FlowMatching(L.LightningModule):
     def __init__(self, data="data/carra2_alaska.npz", years=None, holdout=None, batch=24, lr=1e-4,

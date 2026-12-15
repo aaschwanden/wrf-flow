@@ -95,6 +95,8 @@ def setup_distributed():
     """(rank, world size), with one process per GPU as started by torchrun."""
     if int(os.environ.get("WORLD_SIZE", 1)) == 1:
         return 0, 1
+    if not torch.cuda.is_available():
+        raise SystemExit("carra2_train.py: several processes but no usable GPU; check nvidia-smi inside the job")
     gpus, local = torch.cuda.device_count(), int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local % gpus)
     # NCCL needs a GPU per process; gloo lets processes share one, for testing.
