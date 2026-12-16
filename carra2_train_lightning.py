@@ -3,8 +3,8 @@ carra2_train.py with PyTorch Lightning: the same network, loss, tiles and
 held-out batches, with Lightning handling GPUs, nodes, precision, logging,
 checkpoints and Slurm.
 
-    python carra2_train_lightning.py                          # southern Alaska, one GPU
-    python carra2_train_lightning.py --data data/carra2_domain --steps 50000 --amp
+    python carra2_train_lightning.py --data data/carra2.zarr --steps 50000 --amp
+    python carra2_train_lightning.py --data data/carra2_alaska.npz   # the notebook's Alaska data
     sbatch carra2_train_lightning.slurm                       # every GPU of an l40s node
 
 Each GPU draws its own batch of --batch tiles, so the batch per step is --batch
@@ -14,7 +14,7 @@ SIGUSR1; Lightning then saves a checkpoint and requeues the job, which carries o
 from it. Started again by hand, a run continues from the newest checkpoint in
 --root unless --fresh is given.
 
-Besides Lightning's checkpoints in --root, the weights are written every
+Data come from carra2_datamodule.CARRA2DataModule. Besides Lightning's checkpoints in --root, the weights are written every
 --save-every steps to --out in carra2_train.py's format, for the notebook.
 """
 
@@ -24,13 +24,13 @@ import signal
 from pathlib import Path
 
 import lightning as L
-import numpy as np
 import torch
 from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger, TensorBoardLogger
 from lightning.pytorch.plugins.environments import SLURMEnvironment
 
-from carra2_train import CHECKPOINT, CHECKPOINT_HOLDOUT, HOLDOUTS, Batches, box, build_model, flow_loss, open_data
+from carra2_datamodule import CARRA2DataModule
+from carra2_train import CHECKPOINT, CHECKPOINT_HOLDOUT, HOLDOUTS, build_model, flow_loss
 
 # Lightning builds DDP on a side stream, so gradients arrive on another stream than
 # the one their accumulator was made on: at most a little synchronization, every step.
@@ -39,43 +39,19 @@ if hasattr(torch.autograd.graph, "set_warn_on_accumulate_grad_stream_mismatch"):
 
 
 class FlowMatching(L.LightningModule):
-    def __init__(self, data="data/carra2_alaska.npz", years=None, holdout=None, batch=24, lr=1e-4,
-                 workers=4, seed=0, out=CHECKPOINT):
+    def __init__(self, lr=1e-4, seed=0, out=CHECKPOINT):
         super().__init__()
         self.save_hyperparameters()
         self.model = build_model("cpu")
         self.beta = torch.distributions.Beta(2.0, 1.0)
         self.history, self.running = [], []
 
-    # Data
-    def train_dataloader(self):
-        p = self.hparams
-        seed = [p.seed, self.global_rank, self.global_step]  # differs by GPU and by restart
-        return torch.utils.data.DataLoader(
-            Batches(p.data, p.years, p.batch, p.holdout, seed), batch_size=None, num_workers=p.workers,
-            pin_memory=True, persistent_workers=p.workers > 0, prefetch_factor=4 if p.workers else None)
-
-    def val_dataloader(self):
-        """carra2_train.py's 10 fixed held-out batches with their times; every GPU scores all of them."""
-        p = self.hparams
-        data = open_data(p.data, p.years)
-        self.swe_factor, self.hgt_factor = data.swe_factor, data.hgt_factor
-        test_on = {"inside": box(data, p.holdout)} if p.holdout else {}
-        state = np.random.get_state()
-        np.random.seed(0)
-        held_out = [data.sample(24, test_set=True, **test_on) for _ in range(10)]
-        np.random.set_state(state)
-        with torch.random.fork_rng():
-            torch.manual_seed(0)
-            held_t = [self.beta.sample((24, 1, 1, 1)) for _ in held_out]
-        if self.global_rank == 0:
-            print(f"{self.trainer.world_size} GPU(s), {p.batch * self.trainer.world_size} tiles per step, "
-                  f"{data.depth()} training and {data.depth(True)} test fields of {data.h} x {data.w} cells",
-                  flush=True)
-        return torch.utils.data.DataLoader([(*b, t) for b, t in zip(held_out, held_t)], batch_size=None)
-
     # Steps
     def on_train_start(self):
+        dm = self.trainer.datamodule
+        if self.global_rank == 0:
+            print(f"{self.trainer.world_size} GPU(s), {dm.hparams.batch * self.trainer.world_size} tiles per step, "
+                  f"{dm.description}", flush=True)
         torch.manual_seed(self.hparams.seed + 1000 * self.global_rank + self.global_step)
 
     def training_step(self, batch, _):
@@ -102,8 +78,9 @@ class FlowMatching(L.LightningModule):
             print(f"{self.global_step:6d}  train {train:.4f}  test {test:.4f}", flush=True)
             out = Path(self.hparams.out)
             out.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({"model": self.model.state_dict(), "history": self.history, "swe_factor": self.swe_factor,
-                        "hgt_factor": self.hgt_factor, "data": self.hparams.data}, f"{out}.tmp")
+            dm = self.trainer.datamodule
+            torch.save({"model": self.model.state_dict(), "history": self.history, "swe_factor": dm.swe_factor,
+                        "hgt_factor": dm.hgt_factor, "data": dm.hparams.data}, f"{out}.tmp")
             os.replace(f"{out}.tmp", out)
 
     def configure_optimizers(self):
@@ -125,7 +102,7 @@ def newest_checkpoint(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data", default="data/carra2_alaska.npz", help="Alaska npz, or a whole-domain folder")
+    parser.add_argument("--data", default="data/carra2.zarr", help="Zarr store from carra2_prepare.py (or .npz, .npy folder)")
     parser.add_argument("--steps", type=int, default=10000)
     parser.add_argument("--batch", type=int, default=24, help="tiles per GPU and step")
     parser.add_argument("--lr", type=float, default=1e-4)
@@ -144,7 +121,8 @@ def main():
     root = args.root or f"runs/{Path(out).stem}"
 
     torch.manual_seed(args.seed)  # every process builds the same initial weights
-    module = FlowMatching(args.data, args.years, args.holdout, args.batch, args.lr, args.workers, args.seed, out)
+    module = FlowMatching(args.lr, args.seed, out)
+    data = CARRA2DataModule(args.data, args.years, args.holdout, args.batch, args.workers, args.seed)
     slurm = SLURMEnvironment.detect()
     trainer = L.Trainer(
         accelerator="gpu" if torch.cuda.is_available() else "cpu",
@@ -163,7 +141,7 @@ def main():
                    LearningRateMonitor()],
         enable_progress_bar=not slurm,
     )
-    trainer.fit(module, ckpt_path=None if args.fresh else newest_checkpoint(root))
+    trainer.fit(module, datamodule=data, ckpt_path=None if args.fresh else newest_checkpoint(root))
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@
 
 set -euo pipefail
 GPUS=8
-DATA=${DATA:-data/carra2_domain}      # folder written by carra2_data.py --domain
+DATA=${DATA:-data/carra2.zarr}        # written by carra2_prepare.py
 OUT=${OUT:-checkpoints/carra2_domain_model.pt}
 
 # EDIT: your environment

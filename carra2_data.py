@@ -328,6 +328,48 @@ class CARRA2DomainLoader(CARRA2DataLoader):
         return x, h, block_mean_tensor_vectorized(x, 4)
 
 
+class CARRA2ZarrLoader(CARRA2DomainLoader):
+    """CARRA2DomainLoader for the Zarr store of carra2_prepare.py; tiles are read as needed."""
+
+    def __init__(self, path="data/carra2.zarr", kind="month", swe_factor=50.0, hgt_factor=300.0,
+                 test_years=(2008, 2009), train_years=None):
+        import zarr
+
+        root = zarr.open_group(str(path), mode="r")
+        self.swe_factor, self.hgt_factor, self.dx = swe_factor, hgt_factor, 2500.0
+        self.fields = root[f"sx3_{kind}"]
+        labels = self._labels(path, kind)
+        keep = np.array([kind != "month" or int(s[5:7]) not in (6, 7, 8) for s in labels])
+        year = np.array([int(s[:4]) for s in labels])
+        test = keep & np.isin(year, test_years)
+        train = keep & ~np.isin(year, test_years) & (True if train_years is None else np.isin(year, train_years))
+        self.index, self.index_test = np.flatnonzero(train), np.flatnonzero(test)
+        self.labels, self.labels_test = labels[train], labels[test]
+        self.hgt = torch.from_numpy(root["hgt"][:]) / hgt_factor
+        self.lat, self.lon = torch.from_numpy(root["lat"][:]), torch.from_numpy(root["lon"][:])
+        self.h, self.w = self.hgt.shape
+        self.origin = tuple(root.attrs.get("alaska_origin", (0, 0)))
+        self.attrs = dict(root.attrs)
+
+    @staticmethod
+    def _labels(path, kind):
+        """'YYYY-MM' for months, 'YYYY' for years, decoded by xarray from the time coordinate."""
+        import xarray as xr
+
+        with xr.open_zarr(str(path), consolidated=False) as ds:
+            return np.datetime_as_string(ds[kind].values, unit="M" if kind == "month" else "Y")
+
+
+def open_data(path, train_years=None):
+    """The loader for a Zarr store, an Alaska .npz, or a folder of .npy files."""
+    path = Path(path)
+    if path.suffix == ".zarr":
+        return CARRA2ZarrLoader(path, train_years=train_years)
+    if path.is_dir():
+        return CARRA2DomainLoader(path, train_years=train_years)
+    return CARRA2DataLoader(path, train_years=train_years)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("root", type=Path, help="Folder with daily/, monthly/ and static/")

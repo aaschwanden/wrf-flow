@@ -25,7 +25,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from carra2_data import HOLDOUTS, CARRA2DataLoader, CARRA2DomainLoader
+from carra2_data import HOLDOUTS, CARRA2DomainLoader, open_data
 from models.unet_models import UNet
 
 SIGMA_0 = 1e-3
@@ -60,13 +60,6 @@ def generate(model, h, c, n_steps=50):
     for i in range(n_steps):
         x = x + dt * v(x + dt / 2 * v(x, i * dt), (i + 0.5) * dt)
     return x
-
-
-def open_data(path, train_years=None):
-    """The Alaska npz in memory, or a whole-domain folder memory-mapped."""
-    if Path(path).is_dir():
-        return CARRA2DomainLoader(path, train_years=train_years)
-    return CARRA2DataLoader(path, train_years=train_years)
 
 
 def box(data, name):
@@ -106,7 +99,7 @@ def setup_distributed():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data", default="data/carra2_alaska.npz", help="Alaska npz, or a whole-domain folder")
+    parser.add_argument("--data", default="data/carra2_alaska.npz", help="Zarr store from carra2_prepare.py, Alaska npz, or .npy folder")
     parser.add_argument("--steps", type=int, default=10000)
     parser.add_argument("--batch", type=int, default=24, help="tiles per GPU and step")
     parser.add_argument("--lr", type=float, default=1e-4)
