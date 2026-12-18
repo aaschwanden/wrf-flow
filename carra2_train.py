@@ -139,7 +139,7 @@ def main():
         # Fixed held-out batches, reseeded so that every evaluation sees the same noise.
         np.random.seed(0)
         held_out = [data.sample(24, args.tile, test_set=True, **test_on) for _ in range(10)]
-        with torch.random.fork_rng():
+        with torch.random.fork_rng(devices=[]):
             torch.manual_seed(0)
             held_t = [beta.sample((24, 1, 1, 1)).to(DEVICE) for _ in held_out]
         print(f"{world} GPU(s), {args.batch * world} tiles per step, {data.depth()} training "
@@ -162,7 +162,7 @@ def main():
             running.zero_()
             if rank == 0:
                 model.eval()
-                with torch.random.fork_rng(), torch.no_grad(), autocast:
+                with torch.random.fork_rng(devices=[torch.cuda.current_device()] if DEVICE == "cuda" else []), torch.no_grad(), autocast:
                     torch.manual_seed(1)
                     test = float(np.mean([flow_loss(model, b, t).item() for b, t in zip(held_out, held_t)]))
                 history.append((i, train, test))

@@ -61,7 +61,7 @@ class CARRA2DataModule(L.LightningDataModule):
         np.random.seed(0)
         held_out = [data.sample(24, p.tile, test_set=True, **test_on) for _ in range(10)]
         np.random.set_state(state)
-        with torch.random.fork_rng():
+        with torch.random.fork_rng(devices=[]):  # t is drawn on the CPU
             torch.manual_seed(0)
             beta = torch.distributions.Beta(2.0, 1.0)
             held_t = [beta.sample((24, 1, 1, 1)) for _ in held_out]

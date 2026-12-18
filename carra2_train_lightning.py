@@ -15,6 +15,12 @@ SIGUSR1; Lightning then saves a checkpoint and requeues the job, which carries o
 from it. Started again by hand, a run continues from the newest checkpoint in
 --root unless --fresh is given.
 
+Progress is one bar over --steps: steps done, speed, time left, the running
+training loss and the test loss of the last evaluation (every --save-every
+steps). It redraws at most every --refresh seconds, so a Slurm log stays small;
+`tail -f` on the log shows it live. Losses are also in runs/<name>/logs/ (CSV)
+and runs/<name>/tensorboard/.
+
 Data come from carra2_datamodule.CARRA2DataModule. Besides Lightning's checkpoints in --root, the weights are written every
 --save-every steps to --out in carra2_train.py's format, for the notebook.
 """
@@ -22,11 +28,12 @@ Data come from carra2_datamodule.CARRA2DataModule. Besides Lightning's checkpoin
 import argparse
 import os
 import signal
+import sys
 from pathlib import Path
 
 import lightning as L
 import torch
-from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
+from lightning.pytorch.callbacks import Callback, LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger, TensorBoardLogger
 from lightning.pytorch.plugins.environments import SLURMEnvironment
 
@@ -76,7 +83,6 @@ class FlowMatching(L.LightningModule):
         test = self.trainer.callback_metrics["test_loss"].item()
         self.history.append((self.global_step, train, test))
         if self.global_rank == 0:
-            print(f"{self.global_step:6d}  train {train:.4f}  test {test:.4f}", flush=True)
             out = Path(self.hparams.out)
             out.parent.mkdir(parents=True, exist_ok=True)
             dm = self.trainer.datamodule
@@ -96,6 +102,50 @@ class FlowMatching(L.LightningModule):
         self.history = checkpoint.get("history", [])
 
 
+class StepProgress(Callback):
+    """One tqdm bar over the run's steps, on the first process only.
+
+    Lightning's own bar counts batches within an epoch, which has no end here,
+    and adds a bar for every evaluation; this one counts optimizer steps up to
+    max_steps and shows the losses beside it.
+    """
+
+    def __init__(self, refresh=30.0):
+        self.refresh, self.bar, self.loss = refresh, None, None
+
+    def on_train_batch_start(self, trainer, module, batch, index):
+        # Made at the first step, after the model's own start-up line.
+        if trainer.is_global_zero and self.bar is None:
+            from tqdm import tqdm
+
+            self.bar = tqdm(total=trainer.max_steps, initial=trainer.global_step, unit="step", file=sys.stdout,
+                            mininterval=self.refresh, maxinterval=max(self.refresh, 10), dynamic_ncols=True,
+                            smoothing=0.05, desc="training")
+
+    def on_train_batch_end(self, trainer, module, outputs, batch, index):
+        if self.bar is None:
+            return
+        loss = float(outputs["loss"]) if isinstance(outputs, dict) else float(outputs)
+        self.loss = loss if self.loss is None else 0.98 * self.loss + 0.02 * loss
+        self.bar.set_postfix_str(self._postfix(module), refresh=False)
+        self.bar.update(trainer.global_step - self.bar.n)
+
+    def on_validation_end(self, trainer, module):
+        if self.bar is not None:
+            self.bar.set_postfix_str(self._postfix(module))  # shown at once, not at the next redraw
+
+    def _postfix(self, module):
+        text = f"loss {self.loss:.4f}" if self.loss is not None else ""
+        if module.history:
+            step, _, test = module.history[-1]
+            text += f", test {test:.4f} at {step}"
+        return text
+
+    def on_train_end(self, trainer, module):
+        if self.bar is not None:
+            self.bar.close()
+
+
 def newest_checkpoint(root):
     """Lightning's requeue checkpoint or last.ckpt, whichever is newer."""
     found = list(Path(root).glob("hpc_ckpt_*.ckpt")) + list(Path(root).glob("checkpoints/last.ckpt"))
@@ -113,7 +163,9 @@ def main():
     parser.add_argument("--years", type=int, nargs="+", help="training years (default: all but the test years)")
     parser.add_argument("--workers", type=int, default=4, help="processes per GPU that cut tiles")
     parser.add_argument("--amp", action="store_true", help="bfloat16 mixed precision (L40S, A100, H100)")
-    parser.add_argument("--save-every", type=int, default=500)
+    parser.add_argument("--save-every", type=int, default=500, help="steps between evaluations and saves")
+    parser.add_argument("--refresh", type=float, default=None,
+                        help="seconds between progress-bar redraws (default: 1 in a terminal, 30 in a log file)")
     parser.add_argument("--devices", default="auto", help="GPUs per node (default: all, or Slurm's tasks per node)")
     parser.add_argument("--root", help="Lightning's checkpoints and logs (default: runs/<name of --out>)")
     parser.add_argument("--fresh", action="store_true", help="ignore checkpoints in --root")
@@ -141,8 +193,8 @@ def main():
         # Saved after each evaluation: last.ckpt, and the step with the lowest test loss.
         callbacks=[ModelCheckpoint(dirpath=f"{root}/checkpoints", monitor="test_loss", save_top_k=1, save_last=True,
                                    filename="best-step{step}", auto_insert_metric_name=False),
-                   LearningRateMonitor()],
-        enable_progress_bar=not slurm,
+                   LearningRateMonitor(), StepProgress(args.refresh or (1.0 if sys.stdout.isatty() else 30.0))],
+        enable_progress_bar=False,  # StepProgress instead
     )
     trainer.fit(module, datamodule=data, ckpt_path=None if args.fresh else newest_checkpoint(root))
 
