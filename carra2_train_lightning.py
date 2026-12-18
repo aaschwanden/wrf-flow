@@ -5,6 +5,7 @@ checkpoints and Slurm.
 
     python carra2_train_lightning.py --data data/carra2.zarr --steps 50000 --amp
     python carra2_train_lightning.py --data data/carra2_alaska.npz   # the notebook's Alaska data
+    python carra2_train_lightning.py --data data/carra2_pr_cesm2.zarr --tile 128 --out checkpoints/carra2_pr_cesm2.pt
     sbatch carra2_train_lightning.slurm                       # every GPU of an l40s node
 
 Each GPU draws its own batch of --batch tiles, so the batch per step is --batch
@@ -80,7 +81,8 @@ class FlowMatching(L.LightningModule):
             out.parent.mkdir(parents=True, exist_ok=True)
             dm = self.trainer.datamodule
             torch.save({"model": self.model.state_dict(), "history": self.history, "swe_factor": dm.swe_factor,
-                        "hgt_factor": dm.hgt_factor, "data": dm.hparams.data}, f"{out}.tmp")
+                        "hgt_factor": dm.hgt_factor, "data": dm.hparams.data, "tile": dm.hparams.tile,
+                        "target": dm.target}, f"{out}.tmp")
             os.replace(f"{out}.tmp", out)
 
     def configure_optimizers(self):
@@ -105,6 +107,7 @@ def main():
     parser.add_argument("--data", default="data/carra2.zarr", help="Zarr store from carra2_prepare.py (or .npz, .npy folder)")
     parser.add_argument("--steps", type=int, default=10000)
     parser.add_argument("--batch", type=int, default=24, help="tiles per GPU and step")
+    parser.add_argument("--tile", type=int, default=64, help="tile side in cells; 128 or more for GCM-sized coarse cells")
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--holdout", choices=HOLDOUTS, help="region to withhold; test loss is then inside it")
     parser.add_argument("--years", type=int, nargs="+", help="training years (default: all but the test years)")
@@ -122,7 +125,7 @@ def main():
 
     torch.manual_seed(args.seed)  # every process builds the same initial weights
     module = FlowMatching(args.lr, args.seed, out)
-    data = CARRA2DataModule(args.data, args.years, args.holdout, args.batch, args.workers, args.seed)
+    data = CARRA2DataModule(args.data, args.years, args.holdout, args.batch, args.workers, args.seed, args.tile)
     slurm = SLURMEnvironment.detect()
     trainer = L.Trainer(
         accelerator="gpu" if torch.cuda.is_available() else "cpu",

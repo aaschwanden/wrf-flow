@@ -360,10 +360,49 @@ class CARRA2ZarrLoader(CARRA2DomainLoader):
             return np.datetime_as_string(ds[kind].values, unit="M" if kind == "month" else "Y")
 
 
+class CARRA2PrecipLoader(CARRA2ZarrLoader):
+    """Monthly mean precipitation from carra2_prepare.py --target pr, all 12 months.
+
+    The coarse input is the store's pr_coarse (the month as the GCM of the
+    store's grid sees it), not a block mean. Fields are in mm/day divided by
+    swe_factor, the name kept so checkpoints and the notebook read it as before.
+    """
+
+    def __init__(self, path, swe_factor=10.0, hgt_factor=300.0, test_years=(2008, 2009), train_years=None):
+        import zarr
+
+        root = zarr.open_group(str(path), mode="r")
+        self.swe_factor, self.hgt_factor, self.dx = swe_factor, hgt_factor, DX
+        self.fields, self.coarse = root["pr_month"], root["pr_coarse"]
+        labels = self._labels(path, "month")
+        year = np.array([int(s[:4]) for s in labels])
+        test = np.isin(year, test_years)
+        train = ~test & (True if train_years is None else np.isin(year, train_years))
+        self.index, self.index_test = np.flatnonzero(train), np.flatnonzero(test)
+        self.labels, self.labels_test = labels[train], labels[test]
+        self.hgt = torch.from_numpy(root["hgt"][:]) / hgt_factor
+        self.lat, self.lon = torch.from_numpy(root["lat"][:]), torch.from_numpy(root["lon"][:])
+        self.h, self.w = self.hgt.shape
+        self.origin = tuple(root.attrs.get("alaska_origin", (0, 0)))
+        self.attrs = dict(root.attrs)
+
+    def pull(self, locs, n_pix=64, test_set=False):
+        """Tiles at (time index, row, column): fine precipitation, elevation, the GCM's view of it."""
+        index = self.index_test if test_set else self.index
+        cut = lambda a: torch.from_numpy(np.stack([a[index[i], r:r + n_pix, c:c + n_pix] for i, r, c in locs]))
+        x, c = cut(self.fields)[:, None] / self.swe_factor, cut(self.coarse)[:, None] / self.swe_factor
+        h = torch.stack([self.hgt[r:r + n_pix, c_:c_ + n_pix] for _, r, c_ in locs])[:, None]
+        return x, h, c
+
+
 def open_data(path, train_years=None):
     """The loader for a Zarr store, an Alaska .npz, or a folder of .npy files."""
     path = Path(path)
     if path.suffix == ".zarr":
+        import zarr
+
+        if zarr.open_group(str(path), mode="r").attrs.get("target") == "pr":
+            return CARRA2PrecipLoader(path, train_years=train_years)
         return CARRA2ZarrLoader(path, train_years=train_years)
     if path.is_dir():
         return CARRA2DomainLoader(path, train_years=train_years)

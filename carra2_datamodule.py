@@ -1,7 +1,7 @@
 """
 Lightning DataModule for CARRA2 snowfall maxima.
 
-Training batches are random 64 x 64 tiles, drawn without end from the training
+Training batches are random tiles (64 x 64 unless tile is given), drawn without end from the training
 months; every GPU's tile workers draw their own. Validation is the 10 fixed
 held-out batches of carra2_train.py, which every GPU scores whole. Reads the
 Zarr store of carra2_prepare.py, and also the older .npz and .npy layouts.
@@ -31,15 +31,17 @@ class CARRA2DataModule(L.LightningDataModule):
               the held-out batches lie inside it
     batch     tiles per GPU and step
     workers   tile-cutting processes per GPU
+    tile      tile side in cells
     """
 
-    def __init__(self, data="data/carra2.zarr", years=None, holdout=None, batch=24, workers=4, seed=0):
+    def __init__(self, data="data/carra2.zarr", years=None, holdout=None, batch=24, workers=4, seed=0, tile=64):
         super().__init__()
         self.save_hyperparameters()
 
     def setup(self, stage=None):
         data = open_data(self.hparams.data, self.hparams.years)
         self.swe_factor, self.hgt_factor = data.swe_factor, data.hgt_factor
+        self.target = getattr(data, "attrs", {}).get("target", "sx3")
         self.description = (f"{data.depth()} training and {data.depth(True)} test fields of "
                             f"{data.h} x {data.w} cells from {self.hparams.data}")
         self._data = data
@@ -48,7 +50,7 @@ class CARRA2DataModule(L.LightningDataModule):
         p, trainer = self.hparams, self.trainer
         seed = [p.seed, trainer.global_rank, trainer.global_step]  # differs by GPU and by restart
         return torch.utils.data.DataLoader(
-            Batches(p.data, p.years, p.batch, p.holdout, seed), batch_size=None, num_workers=p.workers,
+            Batches(p.data, p.years, p.batch, p.holdout, seed, p.tile), batch_size=None, num_workers=p.workers,
             pin_memory=True, persistent_workers=p.workers > 0, prefetch_factor=4 if p.workers else None)
 
     def val_dataloader(self):
@@ -57,7 +59,7 @@ class CARRA2DataModule(L.LightningDataModule):
         test_on = {"inside": box(data, p.holdout)} if p.holdout else {}
         state = np.random.get_state()
         np.random.seed(0)
-        held_out = [data.sample(24, test_set=True, **test_on) for _ in range(10)]
+        held_out = [data.sample(24, p.tile, test_set=True, **test_on) for _ in range(10)]
         np.random.set_state(state)
         with torch.random.fork_rng():
             torch.manual_seed(0)

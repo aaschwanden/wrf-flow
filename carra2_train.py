@@ -70,18 +70,18 @@ def box(data, name):
 class Batches(torch.utils.data.IterableDataset):
     """Endless training batches. Each worker opens the data itself, so memory maps are not copied."""
 
-    def __init__(self, path, train_years, batch, holdout, seed):
+    def __init__(self, path, train_years, batch, holdout, seed, tile=64):
         super().__init__()
-        self.args = path, train_years, batch, holdout, seed
+        self.args = path, train_years, batch, holdout, seed, tile
 
     def __iter__(self):
-        path, train_years, batch, holdout, seed = self.args
+        path, train_years, batch, holdout, seed, tile = self.args
         info = torch.utils.data.get_worker_info()
         np.random.seed([*seed, info.id if info else 0])
         data = open_data(path, train_years)
         where = {"outside": box(data, holdout)} if holdout else {}
         while True:
-            yield data.sample(batch, **where)
+            yield data.sample(batch, tile, **where)
 
 
 def setup_distributed():
@@ -102,6 +102,7 @@ def main():
     parser.add_argument("--data", default="data/carra2_alaska.npz", help="Zarr store from carra2_prepare.py, Alaska npz, or .npy folder")
     parser.add_argument("--steps", type=int, default=10000)
     parser.add_argument("--batch", type=int, default=24, help="tiles per GPU and step")
+    parser.add_argument("--tile", type=int, default=64, help="tile side in cells; 128 or more for GCM-sized coarse cells")
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--holdout", choices=HOLDOUTS, help="region to withhold; test loss is then inside it")
     parser.add_argument("--years", type=int, nargs="+", help="training years (default: all but the test years)")
@@ -129,7 +130,7 @@ def main():
 
     beta = torch.distributions.Beta(2.0, 1.0)
     batches = iter(torch.utils.data.DataLoader(
-        Batches(args.data, args.years, args.batch, args.holdout, [args.seed, rank, first]), batch_size=None,
+        Batches(args.data, args.years, args.batch, args.holdout, [args.seed, rank, first], args.tile), batch_size=None,
         num_workers=args.workers, pin_memory=DEVICE == "cuda", persistent_workers=args.workers > 0,
         prefetch_factor=4 if args.workers else None))
     if rank == 0:
@@ -137,7 +138,7 @@ def main():
         test_on = {"inside": box(data, args.holdout)} if args.holdout else {}
         # Fixed held-out batches, reseeded so that every evaluation sees the same noise.
         np.random.seed(0)
-        held_out = [data.sample(24, test_set=True, **test_on) for _ in range(10)]
+        held_out = [data.sample(24, args.tile, test_set=True, **test_on) for _ in range(10)]
         with torch.random.fork_rng():
             torch.manual_seed(0)
             held_t = [beta.sample((24, 1, 1, 1)).to(DEVICE) for _ in held_out]
@@ -169,7 +170,8 @@ def main():
                 Path(out).parent.mkdir(parents=True, exist_ok=True)
                 torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "step": i,
                             "history": history, "swe_factor": data.swe_factor, "hgt_factor": data.hgt_factor,
-                            "data": args.data, "world_size": world}, f"{out}.tmp")
+                            "data": args.data, "world_size": world, "tile": args.tile,
+                            "target": getattr(data, "attrs", {}).get("target", "sx3")}, f"{out}.tmp")
                 os.replace(f"{out}.tmp", out)  # a job killed while saving leaves the last checkpoint intact
             if world > 1:
                 dist.barrier()
