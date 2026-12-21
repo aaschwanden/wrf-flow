@@ -157,14 +157,24 @@ class UNet(nn.Module):
         channel_mult=(1, 2, 2, 2),
         num_heads=1,
         time_embedding_dim=None,
+        time_scale=1.0,
     ):
         super().__init__()
-        
+
         if time_embedding_dim is None:
             time_embedding_dim = model_channels * 4
-        
+
         self.time_embedding_dim = time_embedding_dim
-        
+        # The sinusoidal embedding's frequencies run from 1 down to 1/10000, a range
+        # chosen for inputs in the thousands (token positions, DDPM's integer steps
+        # 0..1000). Flow-matching time lies in [0, 1], where even the fastest
+        # component sin(t) covers under a sixth of a cycle and most components are
+        # nearly constant. Multiplying t by time_scale (1000 for flow matching)
+        # restores the intended range. It is a buffer, so it is saved with the
+        # weights: a checkpoint trained without it fails to load instead of
+        # silently receiving times 1000 times larger than it learned.
+        self.register_buffer("time_scale", torch.tensor(float(time_scale)))
+
         # Time embedding
         self.time_embed = nn.Sequential(
             nn.Linear(model_channels, time_embedding_dim),
@@ -244,7 +254,7 @@ class UNet(nn.Module):
     
     def forward(self, x, timesteps):
         # Time embedding
-        time_emb = get_timestep_embedding(timesteps, self.time_embedding_dim // 4)
+        time_emb = get_timestep_embedding(timesteps * self.time_scale, self.time_embedding_dim // 4)
         time_emb = self.time_embed(time_emb)
         
         # Initial convolution

@@ -123,14 +123,16 @@ Conditional flow matching \citep{lipman2023} is a framework for training generat
 \subsection{Mathematical Framework}
 Given a high-resolution precipitation field $\mathbf{x}_1 \sim p_{\mbox{\tiny data}}$ and Gaussian noise $\mathbf{x}_0 \sim \mathcal{N}(0, \mathbf{I})$, the optimal transport probability path interpolates between these distributions:
 $$\mathbf{x}_t = \sigma(t) \mathbf{x}_0 + \mu(t) \mathbf{x}_1$$
-where $\sigma(t)$ and $\mu(t)$ are smooth monotonic functions satisfying $\sigma(0)=1, \mu(0)=0$ and $\sigma(1)=0, \mu(1)=1$. The velocity field in probability space is then:
-$$\mathbf{v}(\mathbf{x}_t, t \mid \mathbf{c}) = \dot{\mu}(t) \mathbf{x}_1 - \dot{\sigma}(t) \mathbf{x}_0$$
-where $\mathbf{c}$ denotes the conditioning information (coarse climate and topography). To train the generative model, we parameterize the velocity field $\mathbf{v}_\theta(\mathbf{x}_t, t \mid \mathbf{c})$ via a neural network and minimize the mean squared velocity prediction error:
+where $\sigma(t)$ and $\mu(t)$ are smooth monotonic functions satisfying $\sigma(0)=1, \mu(0)=0$ and $\sigma(1)=0, \mu(1)=1$. For a fixed pair $(\mathbf{x}_0, \mathbf{x}_1)$, the velocity along this path is its time derivative:
+$$\mathbf{u}_t(\mathbf{x}_t \mid \mathbf{x}_0, \mathbf{x}_1) = \frac{d\mathbf{x}_t}{dt} = \dot{\mu}(t)\,\mathbf{x}_1 + \dot{\sigma}(t)\,\mathbf{x}_0 .$$
+Since $\sigma$ decreases, $\dot{\sigma}<0$; for the linear schedule $\sigma(t)=1-t$, $\mu(t)=t$ this reduces to $\mathbf{u}_t = \mathbf{x}_1 - \mathbf{x}_0$.
+
+Let $\mathbf{c}$ denote the conditioning information (coarse climate and topography), which determines the distribution from which $\mathbf{x}_1$ is drawn. To train the generative model, we parameterize the velocity field $\mathbf{v}_\theta(\mathbf{x}_t, t \mid \mathbf{c})$ via a neural network and minimize the mean squared velocity prediction error:
 \begin{equation}
 \label{eq:loss}
-\mathcal{L} = \mathbb{E}_{t, \mathbf{x}_1, \mathbf{x}_0, \mathbf{c}} \left\| \mathbf{v}_\theta(\mathbf{x}_t, t \mid \mathbf{c}) - \mathbf{v}(\mathbf{x}_t, t \mid \mathbf{c}) \right\|_2^2,
+\mathcal{L} = \mathbb{E}_{t, \mathbf{x}_1, \mathbf{x}_0, \mathbf{c}} \left\| \mathbf{v}_\theta(\mathbf{x}_t, t \mid \mathbf{c}) - \mathbf{u}_t(\mathbf{x}_t \mid \mathbf{x}_0, \mathbf{x}_1) \right\|_2^2.
 \end{equation}
-which is masked to exclude pixels with missing precipitation data. This objective directly minimizes the distance between predicted and target velocity fields, providing a more stable optimization target than score matching used in diffusion models.
+Although each target $\mathbf{u}_t$ depends on the particular pair, the minimizer of this loss is the conditional expectation of $\mathbf{u}_t$ over all pairs passing through $\mathbf{x}_t$, which is the marginal velocity field that transports the noise distribution to the conditional data distribution. The loss is masked to exclude pixels with missing precipitation data. This objective directly minimizes the distance between predicted and target velocity fields, providing a more stable optimization target than score matching used in diffusion models.
 
 % --------------------------------------
 \subsection{Architecture: Conditional U-Net with Self-Attention}

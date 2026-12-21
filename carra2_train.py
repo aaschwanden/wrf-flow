@@ -37,8 +37,11 @@ warnings.filterwarnings("ignore", message="Grad strides do not match bucket view
 
 
 def build_model(device=DEVICE):
+    # time_scale=1000 spreads t in [0, 1] over the sinusoidal embedding's frequency
+    # range; checkpoints saved before this change were trained with 1 and must be retrained.
     return UNet(in_channels=4, model_channels=64, out_channels=1, num_res_blocks=2,
-                attention_resolutions=(16,), channel_mult=(1, 1, 2, 3, 4), dropout=0.1).to(device)
+                attention_resolutions=(16,), channel_mult=(1, 1, 2, 3, 4), dropout=0.1,
+                time_scale=1000).to(device)
 
 
 def flow_loss(model, batch, t):
