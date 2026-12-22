@@ -15,6 +15,9 @@ with 12 calendar months, January first:
     pr_gcm           the GCM's own precipitation, interpolated bilinearly
     pr_carra2        CARRA2's own monthly climatology over the store's years, for reference
 
+on (y, x) in CARRA2's polar stereographic projection, with a CF grid mapping,
+so QGIS and GDAL put Greenland in place, north up.
+
 Coarse input (--mode):
 
     delta  (default) CARRA2's coarse climatology for the month times the GCM's
@@ -119,6 +122,46 @@ class Devices:
             finally:
                 self.free.put(model)
         return self.pool.submit(task)
+
+
+# CARRA2's grid, from the spatial_ref of the store carra2_prepare.py reads: polar
+# stereographic on a sphere, true at the pole, 30 W pointing down from it. The
+# store's x and y (carried into ours) are in this projection, false easting and
+# northing included.
+CARRA2_CRS = {
+    "grid_mapping_name": "polar_stereographic",
+    "latitude_of_projection_origin": 90.0,
+    "standard_parallel": 90.0,
+    "straight_vertical_longitude_from_pole": -30.0,
+    "false_easting": 172840.374543307,
+    "false_northing": 645049.059394855,
+    "semi_major_axis": 6371229.0,
+    "semi_minor_axis": 6371229.0,
+    "longitude_of_prime_meridian": 0.0,
+}
+
+
+def georeference(ds):
+    """Put a (row, col) dataset on the map: dimensions y and x, both increasing, and a CF grid mapping.
+
+    carra2_data._orient leaves projected x along rows and y along columns, both
+    decreasing, so a GIS reading rows as y shows the field turned by 90 degrees.
+    """
+    ds = ds.swap_dims({"row": "x", "col": "y"})
+    ds = ds.transpose(..., "y", "x").sortby("x").sortby("y")
+    crs = dict(CARRA2_CRS)
+    try:  # QGIS and GDAL read the CF attributes; the WKT is for tools that want it
+        import pyproj
+        crs["crs_wkt"] = crs["spatial_ref"] = pyproj.CRS.from_cf(CARRA2_CRS).to_wkt()
+    except ImportError:
+        pass
+    ds["polar_stereographic"] = ((), np.int32(0), crs)
+    ds["x"].attrs.update(standard_name="projection_x_coordinate", long_name="x in the CARRA2 projection", axis="X")
+    ds["y"].attrs.update(standard_name="projection_y_coordinate", long_name="y in the CARRA2 projection", axis="Y")
+    for k, v in ds.data_vars.items():
+        if {"x", "y"} <= set(v.dims):
+            v.attrs["grid_mapping"] = "polar_stereographic"
+    return ds.set_coords([k for k in ("lat", "lon") if k in ds])
 
 
 @torch.no_grad()
@@ -283,9 +326,12 @@ def main():
                    "mode": args.mode, **({"control": args.control, "ratio_limits": list(args.ratio_limits)} if args.mode == "delta" else {}),
                    "model": args.model, "data": args.data, "carra2_years": root.attrs.get("years", []),
                    "samples": args.samples, "steps": args.steps, "tile": tile, "overlap": overlap, "seed": args.seed,
-                   "grid": "CARRA2 2.5 km, oriented as carra2_data._orient", "created_by": "carra2_downscale_gcm.py"})
+                   "grid": "CARRA2 2.5 km, polar stereographic (see polar_stereographic)", "created_by": "carra2_downscale_gcm.py",
+                   "Conventions": "CF-1.8"})
+        ds = georeference(ds)
         path_out = out_dir / f"pr_{model_name}_{e}_{args.mode}.nc"
-        ds.to_netcdf(path_out, encoding={k: {"zlib": True, "complevel": 4} for k in ds.data_vars})
+        ds.to_netcdf(path_out, encoding={**{k: {"zlib": True, "complevel": 4} for k in ds.data_vars if ds[k].ndim},
+                                         **{k: {"_FillValue": None} for k in ("x", "y", "lat", "lon")}})
         bar.write(f"  wrote {path_out}")
     bar.close()
 
