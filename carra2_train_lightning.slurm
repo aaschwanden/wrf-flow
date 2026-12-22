@@ -8,10 +8,19 @@
 # before the time limit Slurm sends SIGUSR1; Lightning saves a checkpoint in
 # runs/ and requeues the job, which continues from it. scancel stops the chain.
 #
-# Set up for Chinook's l40s partition (up to 5 nodes). Edit the environment lines.
+# Set up for Chinook's l40s partition (4 nodes, n151-n154). Edit the environment lines.
+#
+# Options given to sbatch override the #SBATCH lines below, so the same script
+# runs on the h100 partition (one node, n155). Ask for that node's GPUs and one
+# task per GPU, with no more than 6 CPUs per task in total than it has
+# (scontrol show node n155 lists CfgTRES gres/gpu and CPUTot):
+#
+#     sbatch --partition h100 --gpus-per-node N --ntasks-per-node N carra2_train_lightning.slurm
+#
+# Lightning uses every GPU it sees, and it stops if that differs from the tasks per node.
 
 #SBATCH --job-name carra2-flow
-#SBATCH --partition l40s              # 8 L40S per node, 48 CPUs, 2-day limit
+#SBATCH --partition l40s              # default; 8 L40S per node, 48 CPUs, 2-day limit
 #SBATCH --account icesheet
 #SBATCH --nodes 1
 #SBATCH --ntasks-per-node 8           # one per GPU; Lightning checks that they match

@@ -30,20 +30,31 @@ time bounds, with a warning.
 
 All experiments use the same noise, so differences between them come from the
 GCM, not from the draw.
+
+GPUs: every GPU the job can see is used (sbatch carra2_downscale_gcm.slurm asks
+for a whole L40S node). Batches of --batch tiles are spread over them; the noise
+is drawn on the CPU, so the result is the same for any number of GPUs.
 """
 
 import argparse
+import contextlib
+import copy
+import math
+import queue
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import torch
 import xarray as xr
 import zarr
+from tqdm import tqdm
 
 import gcm_grid
 from carra2_prepare import GREENLAND, latlon_window
-from carra2_train import DEVICE, build_model, generate
+from carra2_train import build_model, generate
 
 MONTHS = np.arange(1, 13)
 
@@ -84,28 +95,67 @@ def taper(tile, overlap):
     return np.outer(w, w)
 
 
+class Devices:
+    """One copy of the model per device, and threads that run tile batches on whichever is free.
+
+    The ODE solver spends its time in GPU kernels, which release Python's GIL, so
+    one thread per GPU keeps every GPU busy without separate processes.
+    """
+
+    def __init__(self, model, devices):
+        self.free = queue.Queue()
+        for d in devices:
+            self.free.put(model if next(model.parameters()).device == d else copy.deepcopy(model).to(d))
+        self.pool = ThreadPoolExecutor(max_workers=len(devices))
+
+    def submit(self, fn, *args):
+        """Run fn(model, *args) on the next free device."""
+        def task():
+            model = self.free.get()
+            try:
+                device = next(model.parameters()).device
+                with torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext():
+                    return fn(model, *args)
+            finally:
+                self.free.put(model)
+        return self.pool.submit(task)
+
+
 @torch.no_grad()
-def downscale(model, hgt, coarse, samples, tile, overlap, steps, batch, seed, amp):
-    """Mean and standard deviation of `samples` downscaled fields for one month, in the model's units."""
+def downscale(devices, hgt, coarse, samples, tile, overlap, steps, batch, seed, amp, bar=None):
+    """Mean and standard deviation of `samples` downscaled fields for one month, in the model's units.
+
+    Batches of tiles run on all of `devices` at once. Their starting noise is drawn
+    on the CPU from `seed` in a fixed order, and the results are added up in that
+    order, so the fields do not depend on how many GPUs there are. `bar`, a tqdm
+    bar, advances by one for each batch of tiles.
+    """
     h_, w_ = coarse.shape
     places = [(r, c) for r in tiles(h_, tile, overlap) for c in tiles(w_, tile, overlap)]
+    groups = [places[k:k + batch] for k in range(0, len(places), batch)]
     weight = taper(tile, overlap)
     norm = np.zeros((h_, w_), "float32")
     for r, c in places:
         norm[r:r + tile, c:c + tile] += weight
     total, squares = np.zeros((h_, w_)), np.zeros((h_, w_))
     hgt_t, coarse_t = torch.from_numpy(hgt), torch.from_numpy(coarse)
-    torch.manual_seed(seed)
+    noise = torch.Generator().manual_seed(seed)
+
+    def run(model, group, x0):
+        device = next(model.parameters()).device
+        h = torch.stack([hgt_t[r:r + tile, c:c + tile] for r, c in group])[:, None].to(device)
+        x = torch.stack([coarse_t[r:r + tile, c:c + tile] for r, c in group])[:, None].to(device)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
+            return generate(model, h, x, n_steps=steps, noise=x0).float().cpu().numpy()[:, 0]
+
     for _ in range(samples):
+        jobs = [devices.submit(run, g, torch.randn(len(g), 1, tile, tile, generator=noise)) for g in groups]
         field = np.zeros((h_, w_), "float32")
-        for k in range(0, len(places), batch):
-            group = places[k:k + batch]
-            h = torch.stack([hgt_t[r:r + tile, c:c + tile] for r, c in group])[:, None].to(DEVICE)
-            x = torch.stack([coarse_t[r:r + tile, c:c + tile] for r, c in group])[:, None].to(DEVICE)
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp and DEVICE == "cuda"):
-                out = generate(model, h, x, n_steps=steps).float().cpu().numpy()[:, 0]
-            for (r, c), o in zip(group, out):
+        for group, job in zip(groups, jobs):
+            for (r, c), o in zip(group, job.result()):
                 field[r:r + tile, c:c + tile] += o * weight
+            if bar is not None:
+                bar.update()
         field /= norm
         total += field
         squares += field.astype(float) ** 2
@@ -126,23 +176,34 @@ def main():
     parser.add_argument("--steps", type=int, default=50, help="ODE steps per field")
     parser.add_argument("--tile", type=int, help="default: the tile the model was trained on")
     parser.add_argument("--overlap", type=int, help="cells shared by neighbouring tiles (default: a quarter tile)")
-    parser.add_argument("--batch", type=int, default=32, help="tiles per GPU pass")
+    parser.add_argument("--batch", type=int, default=32, help="tiles per pass on one GPU")
     parser.add_argument("--ratio-limits", type=float, nargs=2, default=(0.2, 5.0), metavar=("LOW", "HIGH"),
                         help="with --mode delta: clip experiment / control to this range")
     parser.add_argument("--floor", type=float, default=0.05, help="with --mode delta: control below this (mm/day) gives ratio 1")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--amp", action="store_true", help="bfloat16 on the GPU")
+    parser.add_argument("--cpu", action="store_true", help="run without a GPU (very slow; for tests)")
     parser.add_argument("--out-dir", default="outputs")
     args = parser.parse_args()
     start = time.time()
+    # PyTorch falls back to the CPU when CUDA fails to start (on a Slurm node, e.g.
+    # "CUDA unknown error"), and a run that takes minutes on a GPU then takes many
+    # hours with no sign of trouble. Stop instead, unless the CPU is asked for.
+    if not torch.cuda.is_available() and not args.cpu:
+        raise SystemExit("no GPU visible to PyTorch (see any CUDA warning above); "
+                         "check with nvidia-smi on the node, or pass --cpu to run without one")
 
     # The model and its scaling
-    saved = torch.load(args.model, map_location=DEVICE, weights_only=True)
+    saved = torch.load(args.model, map_location="cpu", weights_only=True)
     if saved.get("target", "pr") != "pr":
         raise SystemExit(f"{args.model} was trained on {saved['target']}, not monthly precipitation")
-    model = build_model()
+    model = build_model("cpu")
     model.load_state_dict(saved["model"])
     model.eval()
+    gpus = [torch.device("cuda", i) for i in range(torch.cuda.device_count())]
+    devices = Devices(model, [torch.device("cpu")] if args.cpu else gpus)
+    print(f"{'CPU' if args.cpu else f'{len(gpus)} GPU' + 's' * (len(gpus) != 1)}: "
+          f"{'' if args.cpu else ', '.join(torch.cuda.get_device_name(g) for g in gpus)}", flush=True)
     factor, hgt_factor = saved["swe_factor"], saved["hgt_factor"]
     tile = args.tile or saved.get("tile", 64)
     overlap = args.overlap if args.overlap is not None else tile // 4
@@ -178,9 +239,15 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     model_name = Path(args.gcm.rstrip("/")).name
+    months = [m for m in MONTHS if m in args.months]
+    # One bar over the whole run: a step is one batch of tiles through the ODE solver.
+    n_tiles = len(tiles(r1 - r0, tile, overlap)) * len(tiles(c1 - c0, tile, overlap))
+    per_month = args.samples * math.ceil(n_tiles / args.batch)
+    # In a Slurm log (not a terminal) redraw once a minute, not ten times a second.
+    bar = tqdm(total=len(experiments) * len(months) * per_month, unit="batch", dynamic_ncols=True,
+               mininterval=0.1 if sys.stderr.isatty() else 60, desc=f"{n_tiles} tiles x {args.samples} samples")
     for e in experiments:
         pr, _, month_source, path = gcm[e]
-        months = [m for m in MONTHS if m in args.months]
         result = {k: np.full((len(months), r1 - r0, c1 - c0), np.nan, "float32")
                   for k in ("pr", "pr_sd", "pr_coarse_input", "pr_gcm")}
         for i, m in enumerate(months):
@@ -193,13 +260,13 @@ def main():
             else:
                 coarse = result["pr_gcm"][i]
             result["pr_coarse_input"][i] = coarse
-            mean, sd = downscale(model, (hgt / hgt_factor).astype("float32"), (coarse / factor).astype("float32"),
-                                 args.samples, tile, overlap, args.steps, args.batch, args.seed + m, args.amp)
+            mean, sd = downscale(devices, (hgt / hgt_factor).astype("float32"), (coarse / factor).astype("float32"),
+                                 args.samples, tile, overlap, args.steps, args.batch, args.seed + m, args.amp, bar)
             result["pr"][i] = np.maximum(mean * factor, 0)
             result["pr_sd"][i] = sd * factor
-            print(f"  {e} month {m:2d}: GCM {np.nanmean(result['pr_gcm'][i]):.2f}, coarse input {coarse.mean():.2f}, "
+            bar.write(f"  {e} month {m:2d}: GCM {np.nanmean(result['pr_gcm'][i]):.2f}, coarse input {coarse.mean():.2f}, "
                   f"downscaled {result['pr'][i].mean():.2f} +- {result['pr_sd'][i].mean():.2f}, "
-                  f"CARRA2 {clim_fine[m - 1].mean():.2f} mm/day ({time.time() - start:.0f} s)", flush=True)
+                  f"CARRA2 {clim_fine[m - 1].mean():.2f} mm/day ({time.time() - start:.0f} s)")
         units = {"units": "mm day-1"}
         ds = xr.Dataset(
             {"pr": (("month", "row", "col"), result["pr"], {**units, "long_name": "downscaled monthly mean precipitation"}),
@@ -219,7 +286,8 @@ def main():
                    "grid": "CARRA2 2.5 km, oriented as carra2_data._orient", "created_by": "carra2_downscale_gcm.py"})
         path_out = out_dir / f"pr_{model_name}_{e}_{args.mode}.nc"
         ds.to_netcdf(path_out, encoding={k: {"zlib": True, "complevel": 4} for k in ds.data_vars})
-        print(f"  wrote {path_out}", flush=True)
+        bar.write(f"  wrote {path_out}")
+    bar.close()
 
 
 if __name__ == "__main__":

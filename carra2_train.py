@@ -55,10 +55,15 @@ def flow_loss(model, batch, t):
 
 
 @torch.no_grad()
-def generate(model, h, c, n_steps=50):
-    """Integrate the flow from noise to snowfall with the midpoint rule."""
+def generate(model, h, c, n_steps=50, noise=None):
+    """Integrate the flow from noise to snowfall with the midpoint rule.
+
+    noise: the starting field, shaped like c; default a fresh draw on c's device.
+    Passing it makes the result independent of which device's random numbers ran.
+    """
     model.eval()
-    x, zero, dt = torch.randn_like(c), torch.zeros_like(c), 1 / n_steps
+    x = torch.randn_like(c) if noise is None else noise.to(c.device, c.dtype)
+    zero, dt = torch.zeros_like(c), 1 / n_steps
     v = lambda x, t: model(torch.cat((x, h, c, zero), dim=1), torch.full((1,), t, device=x.device))
     for i in range(n_steps):
         x = x + dt * v(x + dt / 2 * v(x, i * dt), (i + 0.5) * dt)
