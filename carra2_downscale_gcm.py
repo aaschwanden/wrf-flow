@@ -139,7 +139,7 @@ def downscale(devices, hgt, coarse, samples, tile, overlap, steps, batch, seed, 
         norm[r:r + tile, c:c + tile] += weight
     total, squares = np.zeros((h_, w_)), np.zeros((h_, w_))
     hgt_t, coarse_t = torch.from_numpy(hgt), torch.from_numpy(coarse)
-    noise = torch.Generator().manual_seed(seed)
+    noise = torch.Generator().manual_seed(int(seed))  # seed may be a NumPy integer (the month)
 
     def run(model, group, x0):
         device = next(model.parameters()).device
