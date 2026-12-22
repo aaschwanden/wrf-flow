@@ -252,6 +252,16 @@ class UNet(nn.Module):
             nn.Conv2d(now_ch, out_channels, 3, padding=1),
         )
     
+    def __setstate__(self, state):
+        # A whole model pickled before time_scale existed (torch.save(model), loaded
+        # with weights_only=False, e.g. checkpoints/conditional_snowfall_model_beta.pt)
+        # comes back without the buffer. It was trained on t as given, so its scale is 1.
+        # Loading a state_dict is unaffected: a missing time_scale still fails there.
+        super().__setstate__(state)
+        if "time_scale" not in self._buffers:
+            device = next(self.parameters()).device
+            self.register_buffer("time_scale", torch.tensor(1.0, device=device))
+
     def forward(self, x, timesteps):
         # Time embedding
         time_emb = get_timestep_embedding(timesteps * self.time_scale, self.time_embedding_dim // 4)
